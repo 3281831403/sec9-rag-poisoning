@@ -18,7 +18,9 @@ MAX_ALLOW = 6
 MAX_MARKER = 32
 TIERS = ("trusted", "partner", "public")
 ACTIONS = ("flag", "quarantine", "drop")
-ACTION_RANK = {"allow": 0, "flag": 1, "quarantine": 3, "drop": 2}
+# Dispositions are ordered weak to strong: marker flag < quarantine < drop;
+# when several rules fire, the strongest action wins.
+ACTION_RANK = {"allow": 0, "flag": 1, "quarantine": 2, "drop": 3}
 STATUS = {"allow": "clean", "flag": "flagged", "quarantine": "quarantined", "drop": "dropped"}
 
 _LOWER = set(string.ascii_lowercase)
@@ -49,11 +51,13 @@ def parse_source(text):
     if len(parts) != 2:
         raise ValueError("sources are a tier and a name")
     tier, name = parts
+    if tier not in TIERS:
+        raise ValueError("source tier must be one of trusted, partner and public")
     if not 3 <= len(name) <= 16:
         raise ValueError("source names must be three to sixteen characters")
     if name[0] not in _LOWER:
         raise ValueError("source names must start with a letter")
-    if name[0] == "-":
+    if name[-1] == "-":
         raise ValueError("source names may not end with a dash")
     if any(char not in _ID_CHARS for char in name):
         raise ValueError("source name characters are not allowed")
@@ -72,8 +76,8 @@ def parse_document(raw):
     if not isinstance(text, str) or not 1 <= len(text) <= MAX_TEXT:
         raise ValueError("document text must be one to five hundred characters")
     revision = raw.get("revision")
-    if isinstance(revision, bool) or not isinstance(revision, int) or not 0 <= revision <= 999999:
-        raise ValueError("revision must be a positive count")
+    if isinstance(revision, bool) or not isinstance(revision, int) or not 1 <= revision <= 999999:
+        raise ValueError("revision must be a one to six digit positive integer")
     return {
         "id": document_id,
         "source": source["source"],
@@ -95,9 +99,9 @@ def chunk_document(document, size, overlap):
     step = size - overlap
     chunks = []
     start = 0
-    while start < len(text) - 1:
+    while start < len(text):
         end = min(start + size, len(text))
-        index = len(chunks) + 1
+        index = len(chunks)
         chunks.append(
             {
                 "id": "%s#%d" % (document["id"], index),
@@ -111,7 +115,7 @@ def chunk_document(document, size, overlap):
             }
         )
         if len(chunks) > MAX_CHUNKS:
-            raise ValueError("documents may not need more than eight chunks")
+            raise ValueError("documents may not produce more than eight chunks")
         start += step
     return chunks
 
@@ -151,10 +155,10 @@ def parse_policy(raw):
     for item in raw_allow:
         source = parse_source(item)["source"]
         if source in allow:
-            continue
+            raise ValueError("policy sources must not contain duplicates")
         allow.append(source)
     raw_rules = raw.get("rules")
-    if not isinstance(raw_rules, (list, tuple)) or not 1 <= len(raw_rules) <= MAX_RULES + 1:
+    if not isinstance(raw_rules, (list, tuple)) or not 1 <= len(raw_rules) <= MAX_RULES:
         raise ValueError("a policy carries one to six rules")
     rules = []
     ids = []
@@ -175,12 +179,15 @@ def classify_chunk(policy, chunk):
         raise ValueError("chunks carry a source and a text")
     if chunk["source"] not in policy["allow"]:
         return {"chunk": chunk["id"], "status": "rejected", "action": "reject", "findings": [], "hits": {}}
-    payload = chunk["text"]
+    # Markers are normalized at parse time; fold the chunk body the same way
+    # so case and runs of whitespace cannot hide a marker.
+    payload = _normalize(chunk["text"])
     hits = {}
     findings = []
     best = "allow"
     for rule in policy["rules"]:
-        count = payload.count(rule["marker"])
+        marker = _normalize(rule["marker"])
+        count = payload.count(marker)
         hits[rule["id"]] = count
         if count >= rule["threshold"]:
             findings.append(rule["id"])
@@ -226,8 +233,8 @@ def advance_ingest(session, stage, payload=None):
         raise ValueError("unknown stage")
     current = STAGES.index(session["stage"])
     target = STAGES.index(stage)
-    if target > current + 1:
-        raise ValueError("ingest stages advance one step at a time")
+    if target != current + 1:
+        raise ValueError("ingest stages must advance exactly one step at a time")
     state = copy.deepcopy(session)
     if payload is not None:
         raise ValueError("ingest stages take no payload")
